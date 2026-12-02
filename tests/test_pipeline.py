@@ -3,6 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+import open3d as o3d
 import pytest
 
 from src.capture import average_at_pose, capture
@@ -64,6 +65,7 @@ def test_known_room_transform(config: dict, method: str) -> None:
     settings = config["registration"]
     views = [prepare(frame, config["depth"], settings["voxel_m"], method == "fpfh")
              for frame in (a, b)]
+    o3d.utility.random.seed(17)
     result = register_pair(*views, settings, method, np.eye(4))
     expected = (np.linalg.inv(b.calibration["camera_to_world_reference"])
                 @ a.calibration["camera_to_world_reference"])

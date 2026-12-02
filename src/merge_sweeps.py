@@ -11,8 +11,8 @@ import numpy as np
 import open3d as o3d
 
 from .__main__ import session_name, write_report
-from .model import load_config
-from .reconstruct import REG, angle_deg, write_cloud, write_metrics
+from .model import finite_pose, load_config
+from .reconstruct import REG, angle_deg, finite_xyz, points_at, write_cloud, write_metrics
 from .sources.replay_source import ReplaySource
 from .web_viewer import export_web
 
@@ -22,7 +22,7 @@ LOG = logging.getLogger(__name__)
 def read_sweep(raw: Path, output: Path) -> tuple:
     """Carga las poses y calcula descriptores con coordenadas métricas."""
     report = json.loads((output / "reporte.json").read_text(encoding="utf-8"))
-    poses = np.asarray(report["reconstruction"]["camera_to_global"])
+    poses = np.stack([finite_pose(value) for value in report["reconstruction"]["camera_to_global"]])
     source = ReplaySource(raw)
     sift = cv2.SIFT_create(nfeatures=3500, contrastThreshold=0.018)
     frames = []
@@ -32,13 +32,19 @@ def read_sweep(raw: Path, output: Path) -> tuple:
         if desc is None:
             frames.append(None)
             continue
-        cam = frame.intrinsic
         uv = np.rint([point.pt for point in points]).astype(int)
-        uv = uv.clip([0, 0], [cam.width-1, cam.height-1])
-        z = frame.mm[uv[:, 1], uv[:, 0]]/1000
-        xyz = np.column_stack(((uv[:, 0]-cam.cx)*z/cam.fx,
-                               (uv[:, 1]-cam.cy)*z/cam.fy, z))
-        frames.append((xyz @ pose[:3, :3].T + pose[:3, 3], desc, z > 0, uv))
+        height, width = frame.mm.shape
+        uv = uv.clip([0, 0], [width-1, height-1])
+        pixels = (uv[:, 1], uv[:, 0])
+        valid = frame.mm[pixels] > 0
+        if frame.color_valid is not None:
+            valid &= frame.color_valid[pixels]
+        if frame.xyz_m is not None:
+            sdk_xyz = frame.xyz_m[pixels]
+            valid &= finite_xyz(sdk_xyz) & (sdk_xyz[:, 2] > 0)
+        xyz = points_at(frame, *pixels)
+        mapped = xyz @ pose[:3, :3].T + pose[:3, 3]
+        frames.append((mapped, desc, valid & (xyz[:, 2] > 0) & finite_xyz(mapped), uv))
     cloud = o3d.io.read_point_cloud(str(output / "nube_global.ply"))
     return report, poses, frames, cloud
 
@@ -80,11 +86,11 @@ def estimate(matches: list, source: o3d.geometry.PointCloud,
         return o3d.utility.Vector2iVector(np.column_stack((ids, ids)))
 
     model = REG.TransformationEstimationPointToPoint(False)
-    seed = REG.registration_ransac_based_on_correspondence(
+    seed = finite_pose(REG.registration_ransac_based_on_correspondence(
         cloud(a), cloud(b), indices(len(a)), 0.065, model, 3,
         [REG.CorrespondenceCheckerBasedOnEdgeLength(0.85)],
         REG.RANSACConvergenceCriteria(30000, 0.999),
-    ).transformation
+    ).transformation)
 
     def residual(pose: np.ndarray) -> np.ndarray:
         return np.linalg.norm(a @ pose[:3, :3].T + pose[:3, 3] - b, axis=1)
@@ -92,14 +98,15 @@ def estimate(matches: list, source: o3d.geometry.PointCloud,
     keep = residual(seed) < 0.065
     if keep.sum() < 15:
         raise ValueError("No hay suficientes correspondencias 3D coherentes.")
-    pose = model.compute_transformation(cloud(a[keep]), cloud(b[keep]), indices(int(keep.sum())))
+    pose = finite_pose(model.compute_transformation(cloud(a[keep]), cloud(b[keep]), indices(int(keep.sum()))))
     local = REG.registration_icp(source, reference, 0.085, pose,
                                  REG.TransformationEstimationPointToPlane(),
                                  REG.ICPConvergenceCriteria(max_iteration=40))
-    correction = local.transformation @ np.linalg.inv(pose)
+    refined = finite_pose(local.transformation)
+    correction = refined @ np.linalg.inv(pose)
     if (np.linalg.norm(correction[:3, 3]) < 0.08 and angle_deg(correction) < 4
-            and np.count_nonzero(residual(local.transformation) < 0.065) >= 0.90*keep.sum()):
-        pose = local.transformation
+            and np.count_nonzero(residual(refined) < 0.065) >= 0.90*keep.sum()):
+        pose = refined
     errors = residual(pose)
     keep = errors < 0.065
     support = {(i, j) for flag, (_, _, i, j) in zip(keep, matches) if flag}
@@ -125,7 +132,9 @@ def copy_session(sources: list[Path], target: Path) -> None:
             item = dict(entry, index=len(frames))
             item.setdefault("source_session", source.name)
             item.setdefault("source_index", entry["index"])
-            for key in ("rgb", "depth"):
+            for key in ("rgb", "depth", "xyz_m", "color_valid"):
+                if key not in entry:
+                    continue
                 original = source / entry[key]
                 item[key] = f"{key}_{len(frames):04d}{original.suffix}"
                 copyfile(original, target / item[key])
@@ -141,11 +150,22 @@ def merge(reference: str, addition: str, session: str, config: dict) -> Path:
     old, old_poses, old_frames, old_cloud = read_sweep(raw / reference, output / reference)
     new, new_poses, new_frames, new_cloud = read_sweep(raw / addition, output / addition)
     pose, stats = estimate(find_matches(new_frames, old_frames), new_cloud, old_cloud)
+    aligned_poses = [finite_pose(pose @ view).tolist() for view in new_poses]
     LOG.info("Unión %s", stats)
     destination = output / session
     copy_session([raw / reference, raw / addition], raw / session)
-    merged = (old_cloud + new_cloud.transform(pose)).voxel_down_sample(config["registration"]["voxel_m"])
-    write_cloud(merged, destination, "nube_global")
+    poses = old_poses.tolist() + aligned_poses
+    tsdf = None
+    if config.get("tsdf") is not None:
+        from .tsdf import TSDFSettings, fuse_frames, replay_frames
+
+        surface = fuse_frames(replay_frames(raw / session), poses, config["depth"], TSDFSettings(**config["tsdf"]))
+        tsdf = surface.write(destination)
+        merged = surface.cloud
+    else:
+        merged = (old_cloud + new_cloud.transform(pose)).remove_non_finite_points()
+        merged = merged.voxel_down_sample(config["registration"]["voxel_m"])
+        write_cloud(merged, destination, "nube_global")
     count = len(old_poses)
     metrics = old["reconstruction"]["pairs"] + [
         dict(pair, source=count+pair["source"], target=count+pair["target"])
@@ -160,7 +180,10 @@ def merge(reference: str, addition: str, session: str, config: dict) -> Path:
                                  previous=old.get("alignment"), **stats),
                   reconstruction=dict(method="Odometría RGB-D por barrido y correspondencias visuales 3D",
                                       captures=count+len(new_poses), points=len(merged.points), pairs=metrics,
-                                      camera_to_global=np.concatenate((old_poses, pose @ new_poses)).tolist()))
+                                      camera_to_global=poses))
+    if tsdf is not None:
+        report["parameters"] = {**report["parameters"], "depth": config["depth"], "tsdf": config["tsdf"]}
+        report["reconstruction"].update(tsdf=tsdf, intrinsics_status=tsdf["intrinsics_status"])
     write_report(destination / "reporte.json", report)
     return export_web(raw / session, destination)
 

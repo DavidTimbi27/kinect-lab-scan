@@ -9,9 +9,20 @@ import plotly.graph_objects as go
 from plotly.offline import get_plotlyjs
 
 from .__main__ import session_name
-from .model import load_config
+from .model import finite_pose, load_config
 from .reconstruct import project
 from .sources.replay_source import ReplaySource
+
+WEB_POINT_LIMIT = 220_000
+
+
+def display_sample(cloud: o3d.geometry.PointCloud) -> o3d.geometry.PointCloud:
+    """Limita la carga del visor conservando una muestra de la nube exportada."""
+    count = len(cloud.points)
+    if count <= WEB_POINT_LIMIT:
+        return cloud
+    indices = np.linspace(0, count - 1, WEB_POINT_LIMIT, dtype=int)
+    return cloud.select_by_index(indices.tolist())
 
 
 def build_cloud(session: Path, report: dict, voxel_m: float) -> o3d.geometry.PointCloud:
@@ -27,27 +38,26 @@ def build_cloud(session: Path, report: dict, voxel_m: float) -> o3d.geometry.Poi
             tilt = np.deg2rad(frame.calibration.get("tilt_deg", 0))
         view = project(frame, report["parameters"]["depth"]).voxel_down_sample(voxel_m)
         view, _ = view.remove_statistical_outlier(nb_neighbors=14, std_ratio=2.1)
-        merged += view.transform(np.asarray(pose))
+        merged += view.transform(finite_pose(pose)).remove_non_finite_points()
     geometry = report.get("geometry")
     if geometry:
-        merged.transform(np.asarray(geometry["global_to_world"]))
+        merged.transform(finite_pose(geometry["global_to_world"]))
     else:
         c, s = np.cos(tilt), np.sin(tilt)
         merged.rotate(np.array([[1, 0, 0], [0, s, c], [0, -c, s]]), center=(0, 0, 0))
-    cloud = merged.voxel_down_sample(voxel_m)
-    if len(cloud.points) > 220_000:
-        indices = np.linspace(0, len(cloud.points)-1, 220_000, dtype=int)
-        cloud = cloud.select_by_index(indices.tolist())
+    cloud = merged.remove_non_finite_points().voxel_down_sample(voxel_m)
     if not cloud.has_points():
         raise ValueError("La sesión no contiene puntos para visualizar.")
-    return cloud
+    return display_sample(cloud)
 
 
 def specification(cloud: o3d.geometry.PointCloud) -> str:
     """Asigna color real y conserva una escala uniforme entre los ejes."""
     xyz = np.asarray(cloud.points, dtype=np.float32)
-    rgb = np.rint(np.asarray(cloud.colors)*255).astype(np.uint8)
-    rgb[rgb.max(axis=1) < 9] = [79, 93, 108]
+    colors = np.asarray(cloud.colors)
+    if not np.isfinite(xyz).all() or not np.isfinite(colors).all():
+        raise ValueError("El visor requiere posiciones y colores finitos.")
+    rgb = np.rint(colors*255).astype(np.uint8)
     color = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in rgb]
     figure = go.Figure(go.Scatter3d(
         x=xyz[:, 0], y=xyz[:, 1], z=xyz[:, 2], mode="markers",
@@ -67,13 +77,29 @@ def specification(cloud: o3d.geometry.PointCloud) -> str:
 def export_web(session: Path, output: Path, voxel_m: float = 0.015) -> Path:
     """Crea un único HTML con la geometría, estilos y motor de visualización."""
     report = json.loads((output / "reporte.json").read_text(encoding="utf-8"))
-    cloud = build_cloud(session, report, voxel_m)
+    tsdf = report["reconstruction"].get("tsdf")
+    if tsdf is None:
+        cloud = build_cloud(session, report, voxel_m)
+        total = len(cloud.points)
+    else:
+        cloud = o3d.io.read_point_cloud(str(output / tsdf["cloud_file"]))
+        if not cloud.has_points() or len(cloud.points) != tsdf["points"]:
+            raise ValueError("Falta la nube TSDF o su número de puntos difiere del informe.")
+        geometry = report.get("geometry")
+        if geometry:
+            cloud.transform(finite_pose(geometry["global_to_world"]))
+        total = len(cloud.points)
+        cloud = display_sample(cloud)
+    shown = len(cloud.points)
+    point_label = f"{shown:,}".replace(",", " ")
+    if shown < total:
+        point_label += f" de {total:,}".replace(",", " ")
     template = Path(__file__).with_name("visor.html").read_text(encoding="utf-8")
     values = {
         "__PLOTLY_LIBRARY__": get_plotlyjs(),
         "__FIGURE__": specification(cloud),
         "__CAPTURES__": str(report["reconstruction"]["captures"]),
-        "__POINTS__": f"{len(cloud.points):,}".replace(",", " "),
+        "__POINTS__": point_label,
     }
     for key, value in values.items():
         template = template.replace(key, value)

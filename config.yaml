@@ -5,10 +5,11 @@ depth:
   min_mm: 500
   max_mm: 4000
   invalid_mm: [0]
+  temporal_reject_mm: 60
+  spatial_median_mm: 40
+  edge_gradient_mm: 100
 capture:
   average: 5
-  # Nominal del SDK v1 para profundidad 640x480.
-  depth_intrinsic: {width: 640, height: 480, fx: 571.26, fy: 571.26, cx: 320.0, cy: 240.0}
 registration:
   voxel_m: 0.045
   icp_m: 0.09
@@ -18,11 +19,21 @@ registration:
   max_step_deg: 45
   max_rmse_m: 0.065
   loop_fitness: 0.55
-  loop_gap: 5
-  loop_distance_m: 1.5
-  loop_angle_deg: 50
   loop_correction_m: 0.35
   loop_correction_deg: 20
+  edge_min_initial_overlap: 0.12
+  edge_fine_m: 0.055
+  edge_max_rmse_m: 0.04
+  edge_loop_preference: 0.5
+  edge_prune_threshold: 0.25
+tsdf:
+  voxel_length: 0.005
+  sdf_trunc: 0.020
+  depth_trunc: 3.25
+  depth_scale: 1000.0
+stations:
+  warn_translation_m: 0.15
+  warn_rotation_deg: 10
 geometry:
   up_hint_camera: [0, -1, 0]
   forward_hint_camera: [0, 0, 1]

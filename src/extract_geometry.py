@@ -58,7 +58,7 @@ def room_axes(planes: list, up_hint: np.ndarray, forward_hint: np.ndarray) -> tu
 
 
 def extract_geometry(cloud_path: Path, output: Path, config: dict,
-                     simulation: bool = False) -> dict:
+                     simulation: bool = False, *, tsdf_mesh_path: Path | None = None) -> dict:
     """Alinea la nube al piso, estima dimensiones y reconstruye una malla BPA."""
     cloud = o3d.io.read_point_cloud(str(cloud_path))
     if len(cloud.points) < 50:
@@ -108,18 +108,21 @@ def extract_geometry(cloud_path: Path, output: Path, config: dict,
     estimates["z"] = "plano de techo" if ceiling else "extensión observada (percentil 99)"
     extents = high-low
 
-    mesh_cloud = cloud.voxel_down_sample(config["mesh_voxel_m"])
-    if not mesh_cloud.has_normals() or np.any(np.linalg.norm(mesh_cloud.normals, axis=1) < 0.5):
-        mesh_cloud.estimate_normals()
-        mesh_cloud.orient_normals_consistent_tangent_plane(20)
-    voxel = config["mesh_voxel_m"]
-    mesh = o3d.geometry.TriangleMesh.create_from_point_cloud_ball_pivoting(
-        mesh_cloud, o3d.utility.DoubleVector([1.25*voxel, 2*voxel, 3*voxel]))
-    mesh.remove_degenerate_triangles()
-    mesh.remove_duplicated_triangles()
-    mesh.remove_unreferenced_vertices()
+    if tsdf_mesh_path is not None:
+        mesh = o3d.io.read_triangle_mesh(str(tsdf_mesh_path)).transform(transform)
+    else:
+        mesh_cloud = cloud.voxel_down_sample(config["mesh_voxel_m"])
+        if not mesh_cloud.has_normals() or np.any(np.linalg.norm(mesh_cloud.normals, axis=1) < 0.5):
+            mesh_cloud.estimate_normals()
+            mesh_cloud.orient_normals_consistent_tangent_plane(20)
+        voxel = config["mesh_voxel_m"]
+        mesh = o3d.geometry.TriangleMesh.create_from_point_cloud_ball_pivoting(
+            mesh_cloud, o3d.utility.DoubleVector([1.25*voxel, 2*voxel, 3*voxel]))
+        mesh.remove_degenerate_triangles()
+        mesh.remove_duplicated_triangles()
+        mesh.remove_unreferenced_vertices()
     if not mesh.has_triangles():
-        raise ValueError("BPA no produjo triángulos. Ajusta mesh_voxel_m y revisa cobertura y normales.")
+        raise ValueError("La reconstrucción no contiene triángulos.")
     mesh.compute_vertex_normals()
     for extension in ("obj", "ply"):
         path = output / f"malla.{extension}"

@@ -84,6 +84,12 @@ def write_report(path: Path, report: dict) -> None:
              f"- Registro: {reconstruction.get('method', 'pendiente')}",
              f"- Puntos fusionados: {reconstruction.get('points', 'pendiente')}"]
     lines.append(f"- Tiempo acumulado: {sum(report['time_s'].values()):.2f} s")
+    if status := reconstruction.get("intrinsics_status", report.get("intrinsics_status")):
+        lines.append(f"- Intrínsecos: {status}")
+    if tsdf := reconstruction.get("tsdf"):
+        lines += [f"- Triángulos TSDF: {tsdf['triangles']}",
+                  f"- Integración TSDF mediana: {tsdf['integrate_ms_median']:.1f} ms por captura",
+                  f"- RSS máximo muestreado: {tsdf['process_rss_sampled_max_mib']:.1f} MiB"]
     for stage, seconds in report["time_s"].items():
         lines.append(f"- {stage}: {seconds:.2f} s")
     if geometry := report.get("geometry"):
@@ -92,11 +98,14 @@ def write_report(path: Path, report: dict) -> None:
         lines += [f"- Eje {axis}: {basis}" for axis, basis in geometry["dimension_basis"].items()]
     if pairs := reconstruction.get("pairs"):
         lines += ["", "## Registro por pares", "",
-                  "| Origen | Destino | Lazo | Aceptado | Fitness | RMSE (m) |",
-                  "| --- | --- | --- | --- | ---: | ---: |"]
+                  "| Origen | Destino | Lazo | Aceptado | Fitness | RMSE (m) | Motivo |",
+                  "| --- | --- | --- | --- | ---: | ---: | --- |"]
         for pair in pairs:
+            fitness, rmse = pair.get("fitness"), pair.get("inlier_rmse_m")
+            fitness_text = f"{fitness:.3f}" if fitness is not None else "—"
+            rmse_text = f"{rmse:.4f}" if rmse is not None else "—"
             lines.append(f"| {pair['source']} | {pair['target']} | {pair['loop']} | "
-                         f"{pair['accepted']} | {pair['fitness']:.3f} | {pair['inlier_rmse_m']:.4f} |")
+                         f"{pair['accepted']} | {fitness_text} | {rmse_text} | {pair.get('reason', '—')} |")
         lines += ["", "Las matrices origen → destino están en `reporte.json` y `registro_pares.json`."]
     lines += ["", "## Parámetros", "", "```json",
               json.dumps(report["parameters"], ensure_ascii=False, indent=2), "```"]
@@ -120,6 +129,10 @@ def run(args: argparse.Namespace) -> None:
         report["parameters"]["depth"] = config["depth"]
         manifest = json.loads((raw / "metadata.json").read_text(encoding="utf-8"))
         frames = manifest["frames"]
+        report["intrinsics_status"] = "verificados" if all(
+            frame["sensor"] == "synthetic_room" or frame["calibration"].get("depth_intrinsic_verified") is True
+            for frame in frames
+        ) else "provisionales"
         report["parameters"]["capture"] = dict(source=args.source, sensor=frames[0]["sensor"],
                                                intrinsic=frames[0]["intrinsic"],
                                                calibration=frames[0]["calibration"],
@@ -134,12 +147,17 @@ def run(args: argparse.Namespace) -> None:
         report["reconstruction"] = reconstruct(raw, output, config, args.method)
         report["time_s"]["reconstrucción"] = perf_counter()-start
         report["parameters"].update({key: config[key] for key in ("depth", "registration")})
+        if config.get("tsdf") is not None:
+            report["parameters"]["tsdf"] = config["tsdf"]
         write_report(report_path, report)
     if args.command in ("geometry", "all"):
         from .extract_geometry import extract_geometry
 
         start = perf_counter()
-        geometry = extract_geometry(output / "nube_global.ply", output, config["geometry"], args.simulation)
+        tsdf = report.get("reconstruction", {}).get("tsdf")
+        mesh_path = output / tsdf["mesh_file"] if tsdf else None
+        geometry = extract_geometry(output / "nube_global.ply", output, config["geometry"], args.simulation,
+                                    tsdf_mesh_path=mesh_path)
         report["geometry"] = geometry
         report["time_s"]["geometría"] = perf_counter()-start
         report["parameters"]["geometry"] = config["geometry"]
